@@ -12,12 +12,14 @@ import { refreshEventImages } from './features/imageCache';
 import { initPlacePicker } from './features/place';
 import { initConfirmBackButton, initFormSnapshot } from './features/snapshot';
 import { initSubmitCheck } from './features/submitCheck';
-import { initConfirmImage, initEditImagePicker, initImagePicker, processPendingUpload } from './features/thumbnail';
+import { initConfirmImage, initEditImagePicker, initImagePicker } from './features/thumbnail';
 import { initMinuteOptions, initSmartTime, restoreEditMinutes } from './features/time';
+import { processUploads } from './features/upload';
 import { isSmartphone } from './lib/page';
 
 // 手机版页面没有 Bootstrap，按钮等用 .ene-sp 下的样式
-document.documentElement.classList.toggle('ene-sp', isSmartphone());
+// （只在活动相关页面：其他页面只有上传图片的提示，不要影响网站自己的按钮）
+document.documentElement.classList.toggle('ene-sp', location.pathname.startsWith('/events/') && isSmartphone());
 
 // 通过脚本更新过图片的活动：给图片地址加版本号，避免显示浏览器缓存里的旧图
 refreshEventImages();
@@ -75,6 +77,7 @@ if (path === '/events/add/confirm') {
     initEditDraft(editId, placePicker, refresh);
   });
   initEditImagePicker(editId);
-} else {
-  processPendingUpload();
 }
+
+// 登录后的图片上传：离开完成页后，由之后打开的任何页面接着做
+processUploads(editId);

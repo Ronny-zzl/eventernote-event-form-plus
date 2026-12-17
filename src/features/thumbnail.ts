@@ -1,16 +1,16 @@
+import { dataUrlToBlob, S3_EVENT_IMAGE } from '../lib/image';
 import { showNotice } from '../lib/notice';
-import { findInitialPlace, insertField, isSmartphone, parseHtml, sleep } from '../lib/page';
+import { insertField, isSmartphone } from '../lib/page';
 import { load, save, type ImageData } from '../lib/storage';
 import { markImageUpdated } from './imageCache';
 import { uploadSize } from './imageRules';
 import { isReturning } from './snapshot';
+import { dropUpload, findUpload, queueUpload } from './upload';
 
 // 登录页没有图片字段（确认页靠隐藏字段转交数据，文件无法带过去），只有编辑页能上传 thumbnail_image。流程：
-//   登录页选图（draftImage）→ 确认页点「登録する」时转为待上传任务（pendingUpload）
-//   → 登录完成后找到新活动，核对活动名和会场后，用编辑页原样提交并附上图片
-const PENDING_TTL_MS = 30 * 60 * 1000;
+//   登录页选图（draftImage）→ 确认页点「登録する」时转为上传任务（uploadJobs）
+//   → 登录完成后由 upload.ts 找到新活动并上传
 const SERVER_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif'];
-const S3_EVENT_IMAGE = 'https://eventernote.s3.amazonaws.com/images/events/';
 
 const readAsDataUrl = (blob: Blob) => new Promise<string>((resolve, reject) => {
   const reader = new FileReader();
@@ -41,12 +41,6 @@ const normalizeImage = async (file: Blob, fileName = ''): Promise<ImageData> => 
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
   return { dataUrl: canvas.toDataURL('image/jpeg', 0.92), name: name.replace(/\.[^.]*$/, '') + '.jpg', type: 'image/jpeg' };
-};
-
-const dataUrlToBlob = (dataUrl: string) => {
-  const [header, base64] = dataUrl.split(',');
-  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-  return new Blob([bytes], { type: header.match(/data:([^;]+)/)![1] });
 };
 
 const firstImageFile = (files?: FileList | null) => [...(files ?? [])].find((f) => f.type.startsWith('image/'));
@@ -253,8 +247,22 @@ export const initEditImagePicker = (eventId: string) => {
         showNotice('この端末では画像を自動で設定できません。下のファイル選択欄から画像を選んでください。', 'error');
       }
     },
-    () => { input.value = ''; },
+    () => {
+      input.value = '';
+      dropUpload(job);
+    },
   );
+  // 刚登录的活动、图片还没上传完就打开了编辑页：把那张图作为新图片放进来，随表单一起提交。
+  // 否则保存时会带上「现在的图」（网站自动生成的）。不提交就离开时，由下一个页面继续上传
+  const job = input.form ? findUpload(eventId, input.form) : undefined;
+  if (job) {
+    try {
+      setInputFile(input, job.image);
+      picker.show(job.image.dataUrl);
+    } catch {
+      // 放不进文件时，离开编辑页后仍由 upload.ts 上传
+    }
+  }
   picker.element.append(Object.assign(document.createElement('p'), {
     className: 'ene-image-note',
     textContent: '新しい画像は「編集完了」を押すと保存されます。選ばなければ現在の画像のままです。',
@@ -262,7 +270,9 @@ export const initEditImagePicker = (eventId: string) => {
   input.after(picker.element);
   // 选了新图片提交时记下，之后打开活动页能立刻看到新图（绕过浏览器缓存）
   input.form?.addEventListener('submit', () => {
-    if (input.files?.length) markImageUpdated(eventId);
+    if (!input.files?.length) return;
+    markImageUpdated(eventId);
+    dropUpload(job);
   });
 };
 
@@ -277,139 +287,6 @@ export const initConfirmImage = () => {
 
   const value = (name: string) => (form.elements.namedItem(name) as HTMLInputElement).value;
   form.addEventListener('submit', () => {
-    save('pendingUpload', { image, eventName: value('event_name'), placeId: value('place_id'), createdAt: Date.now() });
+    queueUpload({ image, eventName: value('event_name'), placeId: value('place_id') });
   });
-};
-
-// ---- 登录完成后：找到新活动并通过编辑页上传图片 ----
-
-const EVENT_LINK = /^(?:https?:\/\/www\.eventernote\.com)?\/events\/(\d+)\/?$/;
-
-// 新活动的 ID 候选。活动页看 URL；完成页找活动链接：电脑版在 .page 里，手机版的结构不同，
-// 所以不看结构，先取文字里带活动名的链接，再按页面顺序取其他的。后面会核对活动名和会场，多试几个也安全
-const candidateEventIds = (eventName: string) => {
-  const ids = new Set<string>();
-  const m = location.pathname.match(/^\/events\/(\d+)\/?$/);
-  if (m) ids.add(m[1]);
-  if (location.pathname.startsWith('/events/add/complete')) {
-    const links = [...document.querySelectorAll('a[href]')]
-      .map((a) => ({ text: a.textContent ?? '', id: a.getAttribute('href')!.match(EVENT_LINK)?.[1] }))
-      .filter((link): link is { text: string; id: string } => !!link.id);
-    links.filter((link) => link.text.includes(eventName.trim())).forEach((link) => ids.add(link.id));
-    links.forEach((link) => ids.add(link.id));
-  }
-  return [...ids].slice(0, 5);
-};
-
-const fetchEditForm = async (eventId: string) => {
-  const res = await fetch(`/events/${eventId}/edit`, { credentials: 'same-origin' });
-  if (!res.ok) return null;
-  const doc = parseHtml(await res.text());
-  const form = doc.querySelector<HTMLFormElement>('#event_form');
-  // 会场下拉框由页面脚本 searchPlaces(都道府県, 会场ID) 填充，HTML 里是空的
-  return form && { form, placeId: findInitialPlace(doc)?.id ?? '' };
-};
-
-const buildEditFormData = (form: HTMLFormElement, placeId: string, image: ImageData) => {
-  const data = new FormData();
-  for (const el of form.elements as unknown as HTMLInputElement[]) {
-    if (!el.name || el.disabled || el.name === 'place_id') continue;
-    if (['file', 'submit', 'button', 'reset', 'image'].includes(el.type)) continue;
-    if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) continue;
-    data.append(el.name, el.value);
-  }
-  data.append('place_id', placeId);
-  data.append('thumbnail_image', dataUrlToBlob(image.dataUrl), image.name);
-  return data;
-};
-
-// S3 图片的 Last-Modified（毫秒）；不存在时 S3 返回 403 → null。S3 允许跨域 GET
-const imageLastModified = async (url: string) => {
-  try {
-    const res = await fetch(`${url}?t=${Date.now()}`, { cache: 'no-store' });
-    return res.ok ? Date.parse(res.headers.get('Last-Modified') ?? '') || 0 : null;
-  } catch {
-    return null;
-  }
-};
-
-// 新活动登录后，网站会在后台根据「関連リンク」生成图片（OGP 图或网页截图），约 5 秒后写入 S3，
-// 覆盖在此之前上传的图片。所以有链接时先等这张自动图片出现再上传
-const SITE_IMAGE_WAIT_MS = 60 * 1000;
-const UPLOAD_LOCK_MS = 2 * 60 * 1000;
-
-const waitForSiteImage = async (url: string) => {
-  const deadline = Date.now() + SITE_IMAGE_WAIT_MS;
-  while (Date.now() < deadline) {
-    const lm = await imageLastModified(url);
-    await sleep(2000); // 出现后也再等一下：原图和缩略图可能不是同时写完
-    if (lm !== null) return lm;
-  }
-  return null;
-};
-
-export const processPendingUpload = async () => {
-  const pending = load('pendingUpload', null);
-  if (!pending) return;
-  if (Date.now() - pending.createdAt > PENDING_TTL_MS) {
-    save('pendingUpload', null);
-    return;
-  }
-  if (pending.uploadingAt && Date.now() - pending.uploadingAt < UPLOAD_LOCK_MS) return; // 其他标签页正在处理
-
-  for (const id of candidateEventIds(pending.eventName)) {
-    const edit = await fetchEditForm(id);
-    if (!edit) continue;
-    const { form, placeId } = edit;
-    if ((form.elements.namedItem('event_name') as HTMLInputElement).value.trim() !== pending.eventName.trim()) continue;
-    if (pending.placeId && placeId !== pending.placeId) {
-      // 会场解析不一致时上传会清空或改错会场，宁可放弃
-      save('pendingUpload', null);
-      showNotice('会場情報を正しく読み取れなかったため、画像の自動アップロードを中止しました。イベント編集画面から手動で追加してください。', 'error');
-      return;
-    }
-    save('pendingUpload', { ...pending, uploadingAt: Date.now() });
-
-    const imageUrl = `${S3_EVENT_IMAGE}${id}_s.jpg`;
-    const hasLink = !!(form.elements.namedItem('link') as HTMLTextAreaElement | null)?.value.trim();
-    let siteImageAt = await imageLastModified(imageUrl);
-    if (siteImageAt === null && hasLink) {
-      const waiting = showNotice('サイトによる画像の自動生成を待っています。このページを開いたままお待ちください…');
-      siteImageAt = await waitForSiteImage(imageUrl);
-      waiting.remove();
-    }
-
-    try {
-      const res = await fetch(form.getAttribute('action')!, {
-        method: 'POST',
-        body: buildEditFormData(form, placeId, pending.image),
-        credentials: 'same-origin',
-      });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-    } catch (err) {
-      save('pendingUpload', null);
-      showNotice(`画像のアップロードに失敗しました（${(err as Error).message}）。イベント編集画面から手動で追加してください。`, 'error');
-      return;
-    }
-    save('pendingUpload', null);
-
-    // 确认 S3 上的图片已换成刚上传的（比自动生成的图片更新）
-    let uploaded = false;
-    for (let i = 0; i < 5 && !uploaded; i++) {
-      const lm = await imageLastModified(imageUrl);
-      uploaded = lm !== null && (siteImageAt === null || lm > siteImageAt);
-      if (!uploaded) await sleep(2000);
-    }
-    markImageUpdated(id); // 发送后就记下（即使没能确认反映，之后打开页面时也会去取新图）
-    if (!uploaded) {
-      showNotice('画像を送信しましたが、反映を確認できませんでした。しばらくしてからイベントページを確認してください。', 'error');
-    } else if (siteImageAt === null && hasLink) {
-      showNotice('サムネイル画像をアップロードしましたが、サイトの自動生成画像に置き換えられる可能性があります。しばらくしてからイベントページを確認してください。', 'error');
-    } else {
-      showNotice('サムネイル画像をアップロードしました。');
-      if (/^\/events\/\d+\/?$/.test(location.pathname)) setTimeout(() => location.reload(), 1500);
-    }
-    return;
-  }
-  // 没找到对应活动时保留任务：用户打开新活动页面时会再次尝试（30 分钟内）
 };

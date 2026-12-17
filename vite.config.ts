@@ -50,7 +50,8 @@ export default defineConfig(({ mode }) => {
           license: 'MIT',
           homepageURL: repo,
           supportURL: `${repo}/issues`,
-          match: ['https://www.eventernote.com/events/*'],
+          // 表单的功能只在 /events/ 下；其他页面只接着上传登录时选的图片、更新图片缓存（main.ts）
+          match: ['https://www.eventernote.com/*'],
           connect: ['www.eventernote.com'], // 手机版取电脑版活动页（GM_xmlhttpRequest）
           'run-at': 'document-idle',
         },

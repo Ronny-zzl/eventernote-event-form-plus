@@ -4,7 +4,7 @@
 // @name:zh-CN         Eventernote 活动登录增强
 // @name:en            Eventernote Add Event Enhancer
 // @namespace          https://github.com/Ronny-zzl/eventernote-event-form-plus
-// @version            0.6.0
+// @version            0.7.0
 // @author             Ronny-zzl
 // @description        イベンターノートのイベント登録・編集画面を使いやすくします：会場検索、出演者のまとめて追加、重複登録の確認、時間入力の改善、出演者の並び替え、出演者セット、確認画面からの戻る、サムネイル画像の追加
 // @description:ja     イベンターノートのイベント登録・編集画面を使いやすくします：会場検索、出演者のまとめて追加、重複登録の確認、時間入力の改善、出演者の並び替え、出演者セット、確認画面からの戻る、サムネイル画像の追加
@@ -14,7 +14,7 @@
 // @icon               https://www.google.com/s2/favicons?sz=64&domain=eventernote.com
 // @homepageURL        https://github.com/Ronny-zzl/eventernote-event-form-plus
 // @supportURL         https://github.com/Ronny-zzl/eventernote-event-form-plus/issues
-// @match              https://www.eventernote.com/events/*
+// @match              https://www.eventernote.com/*
 // @connect            www.eventernote.com
 // @grant              GM_addStyle
 // @grant              GM_getValue
@@ -2134,6 +2134,12 @@
 			target?.focus();
 		}, true);
 	};
+	var S3_EVENT_IMAGE = "https://eventernote.s3.amazonaws.com/images/events/";
+	var dataUrlToBlob = (dataUrl) => {
+		const [header, base64] = dataUrl.split(",");
+		const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+		return new Blob([bytes], { type: header.match(/data:([^;]+)/)[1] });
+	};
 	var uploadSize = (width, height) => {
 		const long = Math.max(width, height);
 		if (long > 700) return null;
@@ -2146,13 +2152,240 @@
 			height: 701
 		};
 	};
-	var PENDING_TTL_MS = 18e5;
+	var FOUND_TTL_MS = 864e5;
+	var UNKNOWN_TTL_MS = 18e5;
+	var MAX_CANDIDATES = 5;
+	var activeJobs = (jobs, now) => jobs.filter((job) => now - job.createdAt < (job.eventId ? FOUND_TTL_MS : UNKNOWN_TTL_MS));
+	var addJob = (jobs, job) => [...jobs.filter((j) => j.eventId || j.eventName !== job.eventName || j.placeId !== job.placeId || j.date !== job.date), job];
+	var addCandidates = (jobs, ids, latestOnly) => {
+		const taken = new Set(jobs.map((job) => job.eventId));
+		const free = ids.filter((id) => !taken.has(id));
+		const latest = Math.max(...jobs.map((job) => job.createdAt));
+		if (!free.length) return jobs;
+		return jobs.map((job) => job.eventId || latestOnly && job.createdAt !== latest ? job : {
+			...job,
+			candidates: [...new Set([...free, ...job.candidates ?? []])].slice(0, MAX_CANDIDATES)
+		});
+	};
+	var isSameEvent = (job, event) => event.eventName.trim() === job.eventName.trim() && (!job.placeId || !event.placeId || event.placeId === job.placeId) && (!job.date || !event.date || event.date === job.date);
+	var readJobs = () => {
+		const old = load("pendingUpload", null);
+		if (old) save("pendingUpload", null);
+		const jobs = load("uploadJobs", []);
+		const active = activeJobs(old ? [...jobs, old] : jobs, Date.now());
+		if (old || active.length !== jobs.length) save("uploadJobs", active);
+		return active;
+	};
+	var getJob = (createdAt) => readJobs().find((job) => job.createdAt === createdAt);
+	var updateJob = (job, patch) => {
+		save("uploadJobs", readJobs().map((j) => j.createdAt === job.createdAt ? {
+			...j,
+			...patch
+		} : j));
+		return {
+			...job,
+			...patch
+		};
+	};
+	var dropUpload = (job) => {
+		if (job) save("uploadJobs", readJobs().filter((j) => j.createdAt !== job.createdAt));
+	};
+	var queueUpload = (job) => {
+		const snapshot = load("formSnapshot", null);
+		const { date_year, date_month, date_day } = snapshot?.selects ?? {};
+		const date = snapshot?.fields.event_name?.trim() === job.eventName.trim() && date_year && date_month && date_day ? [
+			date_year,
+			date_month,
+			date_day
+		].map(Number).join("/") : void 0;
+		save("uploadJobs", addJob(readJobs(), {
+			...job,
+			date,
+			createdAt: Date.now()
+		}));
+	};
+	var readEvent = (form, doc) => {
+		const value = (name) => form.elements.namedItem(name)?.value ?? "";
+		const date = [
+			"date_year",
+			"date_month",
+			"date_day"
+		].map((id) => Number(doc.getElementById(id)?.value));
+		return {
+			form,
+			eventName: value("event_name"),
+			placeId: findInitialPlace(doc)?.id ?? "",
+			date: date.every(Boolean) ? date.join("/") : "",
+			hasLink: !!value("link").trim()
+		};
+	};
+	var findUpload = (eventId, form) => {
+		const jobs = readJobs();
+		const found = jobs.find((job) => job.eventId === eventId);
+		if (found) return found;
+		const event = readEvent(form, document);
+		const candidate = jobs.find((job) => !job.eventId && job.candidates?.includes(eventId) && isSameEvent(job, event));
+		return candidate && updateJob(candidate, {
+			eventId,
+			candidates: void 0
+		});
+	};
+	var EVENT_LINK = /^(?:https?:\/\/www\.eventernote\.com)?\/events\/(\d+)\/?$/;
+	var isCompletePage = () => location.pathname.startsWith("/events/add/complete");
+	var candidateEventIds = (eventName) => {
+		const m = location.pathname.match(/^\/events\/(\d+)\/?$/);
+		if (m) return [m[1]];
+		if (!isCompletePage()) return [];
+		const links = [...document.querySelectorAll("a[href]")].map((a) => ({
+			text: a.textContent ?? "",
+			id: a.getAttribute("href").match(EVENT_LINK)?.[1]
+		})).filter((link) => !!link.id);
+		return [...new Set([...links.filter((link) => link.text.includes(eventName.trim())), ...links].map((link) => link.id))];
+	};
+	var recordCandidates = () => {
+		const jobs = readJobs();
+		const latest = jobs.at(-1);
+		if (!latest || jobs.every((job) => job.eventId)) return;
+		const ids = candidateEventIds(latest.eventName);
+		if (ids.length) save("uploadJobs", addCandidates(jobs, ids, isCompletePage()));
+	};
+	var fetchEditForm = async (eventId) => {
+		const res = await fetch(`/events/${eventId}/edit`, { credentials: "same-origin" });
+		if (!res.ok) return null;
+		const doc = parseHtml(await res.text());
+		const form = doc.querySelector("#event_form");
+		return form && readEvent(form, doc);
+	};
+	var buildEditFormData = (form, placeId, image) => {
+		const data = new FormData();
+		for (const el of form.elements) {
+			if (!el.name || el.disabled || el.name === "place_id") continue;
+			if ([
+				"file",
+				"submit",
+				"button",
+				"reset",
+				"image"
+			].includes(el.type)) continue;
+			if ((el.type === "checkbox" || el.type === "radio") && !el.checked) continue;
+			data.append(el.name, el.value);
+		}
+		data.append("place_id", placeId);
+		data.append("thumbnail_image", dataUrlToBlob(image.dataUrl), image.name);
+		return data;
+	};
+	var imageLastModified = async (url) => {
+		try {
+			const res = await fetch(`${url}?t=${Date.now()}`, { cache: "no-store" });
+			return res.ok ? Date.parse(res.headers.get("Last-Modified") ?? "") || 0 : null;
+		} catch {
+			return null;
+		}
+	};
+	var SITE_IMAGE_WAIT_MS = 6e4;
+	var waitForSiteImage = async (url, deadline) => {
+		for (;;) {
+			const lm = await imageLastModified(url);
+			if (lm === null && Date.now() >= deadline) return null;
+			await sleep(2e3);
+			if (lm !== null) return lm;
+		}
+	};
+	var waitForNewImage = async (url, since) => {
+		for (let i = 0; i < 5; i++) {
+			const lm = await imageLastModified(url);
+			if (lm !== null && (since === null || lm > since)) return true;
+			await sleep(2e3);
+		}
+		return false;
+	};
+	var identify = async (job) => {
+		const others = new Set(readJobs().map((j) => j.eventId));
+		const unread = [];
+		for (const id of job.candidates ?? []) {
+			if (others.has(id)) continue;
+			const edit = await fetchEditForm(id);
+			if (!edit) unread.push(id);
+			else if (isSameEvent(job, edit)) return updateJob(job, {
+				eventId: id,
+				candidates: void 0
+			});
+		}
+		updateJob(job, { candidates: unread });
+		return null;
+	};
+	var MAX_SENDS = 5;
+	var MANUAL = "イベント編集画面から手動で追加してください。";
+	var runJob = async (queued) => {
+		let job = queued.eventId ? queued : await identify(queued);
+		if (!job?.eventId) return;
+		const id = job.eventId;
+		const label = `「${job.eventName}」のサムネイル画像`;
+		const imageUrl = `${S3_EVENT_IMAGE}${id}_s.jpg`;
+		const fail = (message) => {
+			dropUpload(job);
+			showNotice(message, "error");
+		};
+		const first = await fetchEditForm(id);
+		if (!first) return;
+		if (job.siteImageAt === void 0) {
+			const waiting = first.hasLink ? showNotice(`サイトによる画像の自動生成を待ってから、${label}をアップロードします。イベンターノート内の別のページに移動しても続きます。`) : null;
+			const siteImageAt = first.hasLink ? await waitForSiteImage(imageUrl, job.createdAt + SITE_IMAGE_WAIT_MS) : await imageLastModified(imageUrl);
+			waiting?.remove();
+			job = updateJob(job, { siteImageAt });
+		}
+		const siteImageAt = job.siteImageAt ?? null;
+		const unsure = siteImageAt === null && first.hasLink;
+		let uploaded = !!job.sends && !unsure && await waitForNewImage(imageUrl, siteImageAt);
+		if (!uploaded) {
+			if ((job.sends ?? 0) >= MAX_SENDS) return fail(`${label}をアップロードできませんでした。${MANUAL}`);
+			const edit = await fetchEditForm(id);
+			if (!edit || !getJob(job.createdAt)) return;
+			if (job.placeId && !edit.placeId) return fail(`会場情報を正しく読み取れなかったため、${label}の自動アップロードを中止しました。${MANUAL}`);
+			job = updateJob(job, { sends: (job.sends ?? 0) + 1 });
+			let res;
+			try {
+				res = await fetch(edit.form.getAttribute("action"), {
+					method: "POST",
+					body: buildEditFormData(edit.form, edit.placeId, job.image),
+					credentials: "same-origin"
+				});
+			} catch {
+				showNotice(`${label}を送信できませんでした。次にイベンターノートのページを開いたときに再試行します。`, "error");
+				return;
+			}
+			if (!res.ok) return fail(`${label}のアップロードに失敗しました（HTTP ${res.status}）。${MANUAL}`);
+			uploaded = await waitForNewImage(imageUrl, siteImageAt);
+		}
+		dropUpload(job);
+		markImageUpdated(id);
+		if (!uploaded) showNotice(`${label}を送信しましたが、反映を確認できませんでした。しばらくしてからイベントページを確認してください。`, "error");
+		else if (unsure) showNotice(`${label}をアップロードしましたが、サイトの自動生成画像に置き換えられる可能性があります。しばらくしてからイベントページを確認してください。`, "error");
+		else {
+			showNotice(`${label}をアップロードしました。`);
+			if (location.pathname.replace(/\/$/, "") === `/events/${id}`) setTimeout(() => location.reload(), 1500);
+			else refreshEventImages();
+		}
+	};
+	var withLock = (fn) => navigator.locks ? navigator.locks.request("ene-upload", fn) : fn();
+	var processUploads = async (editingId) => {
+		recordCandidates();
+		const isReady = (job) => !!(job.eventId ? job.eventId !== editingId : job.candidates?.length);
+		if (!readJobs().some(isReady)) return;
+		await withLock(async () => {
+			await sleep(300);
+			for (const { createdAt } of readJobs()) {
+				const job = getJob(createdAt);
+				if (!job || !isReady(job)) continue;
+				await runJob(job).catch(() => {});
+			}
+		});
+	};
 	var SERVER_IMAGE_TYPES = [
 		"image/jpeg",
 		"image/png",
 		"image/gif"
 	];
-	var S3_EVENT_IMAGE = "https://eventernote.s3.amazonaws.com/images/events/";
 	var readAsDataUrl = (blob) => new Promise((resolve, reject) => {
 		const reader = new FileReader();
 		reader.onload = () => resolve(reader.result);
@@ -2189,11 +2422,6 @@
 			name: name.replace(/\.[^.]*$/, "") + ".jpg",
 			type: "image/jpeg"
 		};
-	};
-	var dataUrlToBlob = (dataUrl) => {
-		const [header, base64] = dataUrl.split(",");
-		const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-		return new Blob([bytes], { type: header.match(/data:([^;]+)/)[1] });
 	};
 	var firstImageFile = (files) => [...files ?? []].find((f) => f.type.startsWith("image/"));
 	var createImageDrop = (onImage, onRemove) => {
@@ -2387,14 +2615,22 @@
 			}
 		}, () => {
 			input.value = "";
+			dropUpload(job);
 		});
+		const job = input.form ? findUpload(eventId, input.form) : void 0;
+		if (job) try {
+			setInputFile(input, job.image);
+			picker.show(job.image.dataUrl);
+		} catch {}
 		picker.element.append(Object.assign(document.createElement("p"), {
 			className: "ene-image-note",
 			textContent: "新しい画像は「編集完了」を押すと保存されます。選ばなければ現在の画像のままです。"
 		}));
 		input.after(picker.element);
 		input.form?.addEventListener("submit", () => {
-			if (input.files?.length) markImageUpdated(eventId);
+			if (!input.files?.length) return;
+			markImageUpdated(eventId);
+			dropUpload(job);
 		});
 	};
 	var initConfirmImage = () => {
@@ -2406,134 +2642,12 @@
 		cell.querySelector("img").src = image.dataUrl;
 		const value = (name) => form.elements.namedItem(name).value;
 		form.addEventListener("submit", () => {
-			save("pendingUpload", {
+			queueUpload({
 				image,
 				eventName: value("event_name"),
-				placeId: value("place_id"),
-				createdAt: Date.now()
+				placeId: value("place_id")
 			});
 		});
-	};
-	var EVENT_LINK = /^(?:https?:\/\/www\.eventernote\.com)?\/events\/(\d+)\/?$/;
-	var candidateEventIds = (eventName) => {
-		const ids = new Set();
-		const m = location.pathname.match(/^\/events\/(\d+)\/?$/);
-		if (m) ids.add(m[1]);
-		if (location.pathname.startsWith("/events/add/complete")) {
-			const links = [...document.querySelectorAll("a[href]")].map((a) => ({
-				text: a.textContent ?? "",
-				id: a.getAttribute("href").match(EVENT_LINK)?.[1]
-			})).filter((link) => !!link.id);
-			links.filter((link) => link.text.includes(eventName.trim())).forEach((link) => ids.add(link.id));
-			links.forEach((link) => ids.add(link.id));
-		}
-		return [...ids].slice(0, 5);
-	};
-	var fetchEditForm = async (eventId) => {
-		const res = await fetch(`/events/${eventId}/edit`, { credentials: "same-origin" });
-		if (!res.ok) return null;
-		const doc = parseHtml(await res.text());
-		const form = doc.querySelector("#event_form");
-		return form && {
-			form,
-			placeId: findInitialPlace(doc)?.id ?? ""
-		};
-	};
-	var buildEditFormData = (form, placeId, image) => {
-		const data = new FormData();
-		for (const el of form.elements) {
-			if (!el.name || el.disabled || el.name === "place_id") continue;
-			if ([
-				"file",
-				"submit",
-				"button",
-				"reset",
-				"image"
-			].includes(el.type)) continue;
-			if ((el.type === "checkbox" || el.type === "radio") && !el.checked) continue;
-			data.append(el.name, el.value);
-		}
-		data.append("place_id", placeId);
-		data.append("thumbnail_image", dataUrlToBlob(image.dataUrl), image.name);
-		return data;
-	};
-	var imageLastModified = async (url) => {
-		try {
-			const res = await fetch(`${url}?t=${Date.now()}`, { cache: "no-store" });
-			return res.ok ? Date.parse(res.headers.get("Last-Modified") ?? "") || 0 : null;
-		} catch {
-			return null;
-		}
-	};
-	var SITE_IMAGE_WAIT_MS = 6e4;
-	var UPLOAD_LOCK_MS = 12e4;
-	var waitForSiteImage = async (url) => {
-		const deadline = Date.now() + SITE_IMAGE_WAIT_MS;
-		while (Date.now() < deadline) {
-			const lm = await imageLastModified(url);
-			await sleep(2e3);
-			if (lm !== null) return lm;
-		}
-		return null;
-	};
-	var processPendingUpload = async () => {
-		const pending = load("pendingUpload", null);
-		if (!pending) return;
-		if (Date.now() - pending.createdAt > PENDING_TTL_MS) {
-			save("pendingUpload", null);
-			return;
-		}
-		if (pending.uploadingAt && Date.now() - pending.uploadingAt < UPLOAD_LOCK_MS) return;
-		for (const id of candidateEventIds(pending.eventName)) {
-			const edit = await fetchEditForm(id);
-			if (!edit) continue;
-			const { form, placeId } = edit;
-			if (form.elements.namedItem("event_name").value.trim() !== pending.eventName.trim()) continue;
-			if (pending.placeId && placeId !== pending.placeId) {
-				save("pendingUpload", null);
-				showNotice("会場情報を正しく読み取れなかったため、画像の自動アップロードを中止しました。イベント編集画面から手動で追加してください。", "error");
-				return;
-			}
-			save("pendingUpload", {
-				...pending,
-				uploadingAt: Date.now()
-			});
-			const imageUrl = `${S3_EVENT_IMAGE}${id}_s.jpg`;
-			const hasLink = !!form.elements.namedItem("link")?.value.trim();
-			let siteImageAt = await imageLastModified(imageUrl);
-			if (siteImageAt === null && hasLink) {
-				const waiting = showNotice("サイトによる画像の自動生成を待っています。このページを開いたままお待ちください…");
-				siteImageAt = await waitForSiteImage(imageUrl);
-				waiting.remove();
-			}
-			try {
-				const res = await fetch(form.getAttribute("action"), {
-					method: "POST",
-					body: buildEditFormData(form, placeId, pending.image),
-					credentials: "same-origin"
-				});
-				if (!res.ok) throw new Error("HTTP " + res.status);
-			} catch (err) {
-				save("pendingUpload", null);
-				showNotice(`画像のアップロードに失敗しました（${err.message}）。イベント編集画面から手動で追加してください。`, "error");
-				return;
-			}
-			save("pendingUpload", null);
-			let uploaded = false;
-			for (let i = 0; i < 5 && !uploaded; i++) {
-				const lm = await imageLastModified(imageUrl);
-				uploaded = lm !== null && (siteImageAt === null || lm > siteImageAt);
-				if (!uploaded) await sleep(2e3);
-			}
-			markImageUpdated(id);
-			if (!uploaded) showNotice("画像を送信しましたが、反映を確認できませんでした。しばらくしてからイベントページを確認してください。", "error");
-			else if (siteImageAt === null && hasLink) showNotice("サムネイル画像をアップロードしましたが、サイトの自動生成画像に置き換えられる可能性があります。しばらくしてからイベントページを確認してください。", "error");
-			else {
-				showNotice("サムネイル画像をアップロードしました。");
-				if (/^\/events\/\d+\/?$/.test(location.pathname)) setTimeout(() => location.reload(), 1500);
-			}
-			return;
-		}
 	};
 	var selects = (key) => ({
 		hour: byId(`${key}_time_hour`),
@@ -2683,7 +2797,7 @@
 			setTime
 		};
 	};
-	document.documentElement.classList.toggle("ene-sp", isSmartphone());
+	document.documentElement.classList.toggle("ene-sp", location.pathname.startsWith("/events/") && isSmartphone());
 	refreshEventImages();
 	var path = location.pathname.replace(/\/$/, "");
 	var editId = path.match(/^\/events\/(\d+)\/edit$/)?.[1];
@@ -2745,5 +2859,6 @@
 			initEditDraft(editId, placePicker, refresh);
 		});
 		initEditImagePicker(editId);
-	} else processPendingUpload();
+	}
+	processUploads(editId);
 })();

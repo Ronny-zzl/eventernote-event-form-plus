@@ -3,7 +3,7 @@
 Eventernote（https://www.eventernote.com/ ）活动登录页 / 编辑页的 Tampermonkey 用户脚本。
 
 - 仓库：https://github.com/Ronny-zzl/eventernote-event-form-plus （公开，MIT）
-- 当前已发布版本：`0.6.0`（已打 `v0.6.0` 标签并推送，GitHub Release 附更新说明；Greasy Fork 通过 webhook 自动同步）
+- 当前已发布版本：`0.7.0`（已打 `v0.7.0` 标签并推送，GitHub Release 附更新说明；Greasy Fork 通过 webhook 自动同步）
 
 ## 工程结构
 
@@ -14,7 +14,7 @@ Eventernote（https://www.eventernote.com/ ）活动登录页 / 编辑页的 Tam
 - 工具链由 `mise.toml` 固定（Node 26、pnpm 12），本地和 CI（`jdx/mise-action`）共用；pnpm 版本只写在这里（不用 `packageManager`），Node 同时写在 `package.json` 的 `engines`
 - CI（`.github/workflows/ci.yml`）：typecheck、lint、test、build，并检查提交的 `.user.js` 和构建结果一致。push 只在 main 上跑，其他分支只在 PR 上跑
 - Renovate（`renovate.json5`，参考 ../ricotta 的设置）：非大版本合成一个 PR，CI 通过后自动合并；vite / vite-plugin-monkey 单独一组——产物变化时 CI 的一致检查会失败、不会自动合并，留到发布时一起合并重新构建；jsdom / playwright-core 的大版本要本地跑 `pnpm test:e2e`
-- 目录：`src/main.ts`（按页面分发）、`src/style.css`（全部样式，打包时用 GM_addStyle 注入）、`src/lib/`（page = 页面全局变量与小工具、storage = 带类型的 GM 存储、notice、eventPage = 活动页读取缓存、suggest = 会场和出演者共用的输入即搜索候选列表）、`src/features/`（actors、actorSearch、actorBulk、announce、date、duplicateCheck、time、place、snapshot、thumbnail；纯函数放在 `timeParse.ts`、`dateParse.ts`、`placeRank.ts`、`actorRank.ts`、`actorMatch.ts`、`duplicate.ts`，供单元测试）
+- 目录：`src/main.ts`（按页面分发）、`src/style.css`（全部样式，打包时用 GM_addStyle 注入）、`src/lib/`（page = 页面全局变量与小工具、storage = 带类型的 GM 存储、notice、eventPage = 活动页读取缓存、suggest = 会场和出演者共用的输入即搜索候选列表）、`src/features/`（actors、actorSearch、actorBulk、announce、date、duplicateCheck、time、place、snapshot、thumbnail、upload；纯函数放在 `timeParse.ts`、`dateParse.ts`、`placeRank.ts`、`actorRank.ts`、`actorMatch.ts`、`duplicate.ts`、`uploadJobs.ts`，供单元测试）
 - GM API 从 `'$'` 导入（vite-plugin-monkey 的别名）。依赖 `'$'` 的模块在 vitest 里无法加载，所以要测试的逻辑写成不依赖它的纯函数模块
 - 同一行里的输入框、下拉框、按钮用 `ene-ctl` 类统一高度（电脑版 30px，手机版 36px；选择器要写成 `input.ene-ctl[type]`，否则会输给 Bootstrap 的 `input[type="text"] { height: 20px }`）；`.ene-search-row` 里只有文字输入框伸展（`input[type="text"]`），否则按钮也会被拉伸
 - 代码风格：类型用 `type`，函数用箭头函数（oxlint 的 `consistent-type-definitions`、`func-style` 规则强制）；尽量简洁
@@ -113,7 +113,9 @@ Eventernote（https://www.eventernote.com/ ）活动登录页 / 编辑页的 Tam
    - 「書き出し・読み込み」（0.5.3）：GM 存储按设备分开，用文字复制粘贴同步（纯函数 `presetText.ts`）。格式是「# セット名」+「ID 名前」行；读入时同名覆盖、其他保留；从没保存过时不导出示例セット
    - 1、2 在登录页和编辑页都启用（编辑页从 0.2.2 起；已有出演者由内联脚本 `addActor(数字ID, 名字)` 加入，结构与登录页相同）
 3. **确认页「戻って修正する」**：登录页提交时存快照（`formSnapshot`），跳回 `/events/add?ene_restore=1` 后恢复全部字段
-4. **登录页缩略图**：拖入 / Ctrl+V / 选文件（`createImageDrop` 组件）→ `draftImage` → 确认页提交时转为 `pendingUpload`（30 分钟有效）→ 完成后在完成页链接或活动页 URL 找到新活动 ID（完成页不依赖结构：先取文字含活动名的活动链接，再按页面顺序取其他的，最多 5 个；手机版完成页没有 `.page`，之前因此什么都不做），**核对活动名和会场**；有链接时先轮询 S3 等网站自动生成的图片出现（最多 60 秒），再用编辑页原样提交 + `thumbnail_image`，最后用 `Last-Modified` 确认已被替换。0.2.1 起；494918 实测：登录 13:03:54 → 等待后 13:04:00 上传 → 没有再被覆盖
+4. **登录页缩略图**：拖入 / Ctrl+V / 选文件（`createImageDrop` 组件）→ `draftImage` → 确认页提交时转为 `uploadJobs` 里的任务 → 完成后在完成页链接或活动页 URL 找到新活动 ID（完成页不依赖结构：先取文字含活动名的活动链接，再按页面顺序取其他的，最多 5 个；手机版完成页没有 `.page`，之前因此什么都不做），**核对活动名、会场和日期**；有链接时先轮询 S3 等网站自动生成的图片出现（最多 60 秒），再用编辑页原样提交 + `thumbnail_image`，最后用 `Last-Modified` 确认已被替换。0.2.1 起；494918 实测：登录 13:03:54 → 等待后 13:04:00 上传 → 没有再被覆盖
+   - **离开完成页也继续**（0.7.0，`features/upload.ts` + 纯函数 `uploadJobs.ts`）：页面跳转会中断脚本，所以进度（候选 ID、核对后的 ID、自动图片的时间、发送次数）都存进任务，由之后打开的任何页面接着做（所以 `@match` 是全站）。完成页一打开就同步记下候选 ID。找到活动后保留 24 小时，没找到时 30 分钟。用 Web Locks 保证同时只有一个页面处理（页面关闭时浏览器自动释放）。fetch 出错可能只是离开页面，**不能当作失败删除任务**；发送途中离开时先看 S3 的图有没有换，避免重复提交。等待期间用户可能编辑活动，所以发送前重新取编辑页。打开该活动的编辑页时，图片直接放进图片栏，随表单提交
+   - 验证：`.local/tmp/upload-nav.ts`（真实 Chrome + 本地模拟的网站，不访问网络）；用户在真实网站上试用没问题（2026-12-17）
 5. **编辑页图片框**：同一组件，选中的图片用 `DataTransfer` 塞进原生 `thumbnail_image`；不选新图时自动把现在的图一起重新上传，防止网站按链接重新生成（见「图片」一节）
 6. **时间输入**：见下方「时间输入改进」一节
 7. **会场搜索框**（`initPlacePicker`）：都道府県 / 会场下拉框 / 原搜索框隐藏，换成一个搜索框（300ms 防抖、都道府県筛选、名字匹配优先、闭馆的排最后变灰、↑↓Enter）；`#places_list` 只保留选中的一项，用 MutationObserver 防止编辑页大列表到达后覆盖选择；编辑页 / `from_event_id` 从活动页「開催場所」读会场名立即显示；最近使った会場存在 `GM_setValue('recentPlaces')`（10 个）。活动页通过 `fetchEventDoc()` 只请求一次（时间分钟恢复也用它）
@@ -134,7 +136,7 @@ Eventernote（https://www.eventernote.com/ ）活动登录页 / 编辑页的 Tam
 17. **编辑历史から復元**（`features/history.ts` + 纯函数 `historyParse.ts`，编辑页，0.6.0）：用户的需求是和别人同时编辑时自己的输入被整个覆盖，要能快速取回历史版本填进表单。表单开头的按钮打开 modal，列出活动页的历史（`fetchHistoryList`），选中后取 `/api/events/history` 的快照，用 `describeChanges` 显示「现在的输入 → 该版本」的差别，确认后 `replaceSnapshot`（和编辑页草稿恢复共用）。只改表单不提交
    - 手机版活动页的历史列表**没有历史 ID 和准确时间**，也没有按活动 ID 列历史的 API（`event_id=` 等都是 InvalidParameter）。所以手机版用 `GM_xmlhttpRequest` 带电脑版 UA 取活动页（`@connect www.eventernote.com`）。e2e 里通过；**iPhone 的 Tampermonkey for Safari 能否改 UA 未实测**
 
-`@match` 是 `https://www.eventernote.com/events/*`，入口在文件末尾按 pathname 分发。
+`@match` 是 `https://www.eventernote.com/*`，`src/main.ts` 按 pathname 分发；`/events/` 以外的页面只做图片续传和图片缓存刷新。
 
 ### 测试状态
 - 用户实际试用过：登录页图片自动上传（「看起来成功了」）

@@ -13,12 +13,17 @@ export type FormSnapshot = {
   place: { id: string; name: string } | null;
 };
 
-export type PendingUpload = {
+// 登录后自动上传图片的任务（createdAt 兼作标识）
+export type UploadJob = {
   image: ImageData;
   eventName: string;
   placeId: string;
+  date?: string; // "2026/12/9"（不补零）
   createdAt: number;
-  uploadingAt?: number;
+  candidates?: string[]; // 可能是新活动的 ID（还没核对）
+  eventId?: string; // 核对过的新活动 ID
+  siteImageAt?: number | null; // 上传前 S3 图片的时间（null：没有图片；undefined：还没等过）
+  sends?: number; // 已经发送的次数
 };
 
 // Tampermonkey 存储里的全部键（只存在用户浏览器里）
@@ -28,7 +33,8 @@ type Store = {
   recentActors: Actor[];
   formSnapshot: FormSnapshot | null;
   draftImage: ImageData | null;
-  pendingUpload: PendingUpload | null;
+  uploadJobs: UploadJob[];
+  pendingUpload: UploadJob | null; // 0.6.0 以前的任务（只有一个），读到就移进 uploadJobs
   formDraft: (FormSnapshot & { savedAt: number }) | null;
   editDrafts: Record<string, FormSnapshot & { savedAt: number; base: string }>; // 活动 ID → 编辑页草稿（base：打开时的原值）
   imageVersions: Record<string, number>; // 活动 ID → 图片更新时间（用来绕过浏览器缓存）
